@@ -1,0 +1,40 @@
+# hgwbase の deb の依存関係のほかに、ISO から入れるパッケージ。
+# オフラインの現場で無いと困り、常駐して口を開けないものに限る
+
+# NIC のファームウェア。無いと NIC が動かず、取りに行くこともできない
+firmware-bnx2
+firmware-bnx2x
+firmware-misc-nonfree
+firmware-netxen
+firmware-qlogic
+firmware-realtek
+
+# 回線の切り分け
+bind9-dnsutils
+conntrack
+ethtool
+iperf3
+iputils-ping
+mtr-tiny
+tcpdump
+
+# ハードウェアの確認
+lm-sensors
+nvme-cli
+pciutils
+smartmontools
+usbutils
+
+# 作業
+ca-certificates
+curl
+htop
+jq
+less
+networkctl-yaml
+openssh-server
+sudo
+tmux
+unattended-upgrades
+vim-tiny
+wireguard-tools

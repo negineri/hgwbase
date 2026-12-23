@@ -1,0 +1,15 @@
+[Unit]
+Description=Share the WAN RA /64 with the LAN (route, radvd, ndppd)
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+# WAN= と LAN= を hgwbase-config が書く
+EnvironmentFile=/etc/hgwbase/lan-ipv6-relay.env
+ExecStart=/usr/lib/hgwbase/lan-ipv6-relay run
+ExecStopPost=/usr/lib/hgwbase/lan-ipv6-relay stop
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

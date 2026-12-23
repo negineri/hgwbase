@@ -1,0 +1,499 @@
+#!/usr/bin/python3
+"""/etc/hgwbase/config.toml から、ルーターの設定ファイルを作る。
+
+    hgwbase-config wizard    画面で聞いて config.toml を作る
+    hgwbase-config check     config.toml を検査する
+    hgwbase-config apply     設定ファイルを書いて反映する (--force: 手で直したファイルも上書きする)
+
+書くのは systemd-networkd、systemd-resolved、nftables、mapeced の普通の設定ファイルだけ。
+手で直してもよい。直したファイルがあると apply は止まり、上書きしない。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+CONFIG = Path("/etc/hgwbase/config.toml")
+MANIFEST = Path("/var/lib/hgwbase/generated.json")
+LAN = "lan0"
+TUNNEL = "wan4"
+SERVICES = {
+    "mape": "v6プラス / OCN バーチャルコネクト (MAP-E)",
+    "fixed-ip": "v6プラス 固定 IP サービス",
+    "dslite": "DS-Lite (transix など)",
+}
+HEADER = "# hgwbase-config が /etc/hgwbase/config.toml から作った。手で直してもよい\n"
+IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def validate(raw: dict) -> dict:
+    """検査して、既定値を埋めた設定を返す。"""
+
+    def table(name: str, keys: set[str]) -> dict:
+        value = raw.get(name, {})
+        if not isinstance(value, dict):
+            raise ConfigError(f"[{name}] はテーブルで書く")
+        if unknown := set(value) - keys:
+            raise ConfigError(f"[{name}] に知らないキーがある: {sorted(unknown)}")
+        return value
+
+    def ifname(value: object, where: str) -> str:
+        if not isinstance(value, str) or not IFNAME.fullmatch(value):
+            raise ConfigError(f"{where} がインターフェース名ではない: {value!r}")
+        if value in (LAN, TUNNEL):
+            raise ConfigError(f"{where} に {value} は使えない (hgwbase が使う名前)")
+        return value
+
+    if unknown := set(raw) - {"wan", "lan", "fixed_ip", "dslite"}:
+        raise ConfigError(f"知らない項目がある: {sorted(unknown)}")
+    wan = table("wan", {"interface", "service", "ipv6"})
+    lan = table("lan", {"interfaces", "address"})
+
+    config = {
+        "wan": ifname(wan.get("interface"), "wan.interface"),
+        "service": wan.get("service", "mape"),
+        "ipv6": wan.get("ipv6", "pd"),
+    }
+    if config["service"] not in SERVICES:
+        raise ConfigError(f"wan.service は {' / '.join(SERVICES)} のどれか")
+    if config["ipv6"] not in ("pd", "ra"):
+        raise ConfigError("wan.ipv6 は pd / ra のどちらか")
+
+    ports = lan.get("interfaces")
+    if not isinstance(ports, list) or not ports:
+        raise ConfigError("lan.interfaces に 1 つ以上のインターフェース名を並べる")
+    config["ports"] = [ifname(port, "lan.interfaces") for port in ports]
+    if config["wan"] in config["ports"] or len(set(ports)) != len(ports):
+        raise ConfigError("同じインターフェースを 2 回使っている")
+
+    try:
+        address = ipaddress.IPv4Interface(lan.get("address", "192.168.1.1/24"))
+    except ValueError as e:
+        raise ConfigError(f"lan.address が正しくない: {e}") from e
+    network = address.network
+    if not 8 <= network.prefixlen <= 28:
+        raise ConfigError("lan.address のプレフィックス長は 8 から 28 にする")
+    if address.ip in (network.network_address, network.broadcast_address):
+        raise ConfigError("lan.address にはホストのアドレスを書く (例 192.168.1.1/24)")
+    config["address"] = address
+
+    if config["service"] == "fixed-ip":
+        fixed = table("fixed_ip", {"address", "br", "interface_id"})
+        try:
+            config["fixed_ip"] = {
+                "address": ipaddress.IPv4Address(fixed.get("address")),
+                "br": ipaddress.IPv6Address(fixed.get("br")),
+                "interface_id": ipaddress.IPv6Address(fixed.get("interface_id")),
+            }
+        except ValueError as e:
+            raise ConfigError(f"[fixed_ip] が正しくない: {e}") from e
+        if int(config["fixed_ip"]["interface_id"]) >> 64:
+            raise ConfigError("fixed_ip.interface_id は ::a:b:c:d の形で書く")
+    if config["service"] == "dslite":
+        # 空なら DHCPv6 で受け取る
+        aftr = table("dslite", {"aftr"}).get("aftr", "")
+        if not isinstance(aftr, str) or not re.fullmatch(r"[0-9A-Za-z.:-]*", aftr):
+            raise ConfigError("dslite.aftr はホスト名か IPv6 アドレス")
+        config["aftr"] = aftr
+    return config
+
+
+def load() -> dict:
+    try:
+        return validate(tomllib.loads(CONFIG.read_text()))
+    except FileNotFoundError:
+        raise ConfigError(f"{CONFIG} がない。hgwbase-config wizard で作る") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{CONFIG}: {e}") from e
+
+
+def wan_network(c: dict) -> str:
+    network = ["DHCP=ipv6", "IPv6AcceptRA=yes", "LinkLocalAddressing=ipv6"]
+    # DUIDType: NGN の DHCPv6 サーバーは、systemd の既定の DUID-EN に応答しない
+    dhcp = ["SendHostname=no", "RapidCommit=no", "DUIDType=link-layer"]
+    extra = ""
+    if c["ipv6"] == "pd":
+        network.append("KeepConfiguration=dhcp-on-stop")
+        dhcp += [
+            "WithoutRA=solicit",
+            "PrefixDelegationHint=::/56",
+            "UseDelegatedPrefix=yes",
+        ]
+        if c["service"] != "dslite":
+            dhcp.append("UseAddress=no")
+    else:
+        # WAN の /64 は LAN と共有するので、WAN 側に経路を作らない (lan-ipv6-relay)
+        extra = "\n[IPv6AcceptRA]\nUseOnLinkPrefix=no\n"
+    if c["service"] == "dslite" and not c["aftr"]:
+        dhcp.append("RequestOptions=64")
+    # WAN がつながっていなくても、起動を待たせない
+    return (
+        f"[Match]\nName={c['wan']}\n\n[Link]\nRequiredForOnline=no\n\n[Network]\n"
+        + "\n".join(network)
+        + "\n"
+        + extra
+        + "\n[DHCPv6]\n"
+        + "\n".join(dhcp)
+        + "\n"
+    )
+
+
+def lan_network(c: dict) -> str:
+    address = c["address"]
+    network = address.network
+    # アドレスの後ろ半分を配る。ルーター自身が後ろ半分にいるときは前半分 (先頭を除く)
+    half = network.num_addresses // 2
+    in_upper = int(address.ip) - int(network.network_address) >= half
+    offset, size = (1, half - 1) if in_upper else (half, half - 1)
+    text = f"""[Match]
+Name={LAN}
+
+[Link]
+# 起動は LAN のブリッジだけを待つ (ケーブルは無くてよい)。どれも待たない設定にすると、
+# systemd-networkd-wait-online は 2 分待って失敗する
+RequiredForOnline=no-carrier
+
+[Network]
+Address={address}
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
+DHCPServer=yes
+"""
+    if c["ipv6"] == "pd":
+        text += "IPv6SendRA=yes\nDHCPPrefixDelegation=yes\n"
+    text += f"""
+[DHCPServer]
+PoolOffset={offset}
+PoolSize={min(size, 1024)}
+EmitDNS=yes
+DNS={address.ip}
+"""
+    if c["ipv6"] == "pd":
+        text += f"""
+[IPv6SendRA]
+DNS=_link_local
+
+[DHCPPrefixDelegation]
+UplinkInterface={c['wan']}
+SubnetId=0x1
+"""
+    return text
+
+
+def mapeced(c: dict) -> str:
+    text = f'upstream_interface = "{c["wan"]}"\n\n'
+    if c["service"] == "mape":
+        return text + (
+            f'[mape]\ntunnel_interface = "{TUNNEL}"\nstatic_rule = true\n'
+            'ce_calc = "draft"\ntunnel_mtu = 1460\n'
+        )
+    if c["service"] == "fixed-ip":
+        fixed = c["fixed_ip"]
+        return text + (
+            f'[[fixed_ip]]\ntunnel_interface = "{TUNNEL}"\n'
+            f'ipv4_addr = "{fixed["address"]}"\nbr_addr = "{fixed["br"]}"\n'
+            f'interface_id = "{fixed["interface_id"]}"\ntunnel_mtu = 1460\n'
+        )
+    text += f'[dslite]\ntunnel_interface = "{TUNNEL}"\ntunnel_mtu = 1460\n'
+    return text + (f'aftr = "{c["aftr"]}"\n' if c["aftr"] else "")
+
+
+def nftables(c: dict) -> str:
+    text = f"""#!/usr/sbin/nft -f
+{HEADER}#
+# mapeced も自分のテーブル (table ip mapeced) を作るので、flush ruleset は使わない
+
+table inet hgwbase
+flush table inet hgwbase
+
+table inet hgwbase {{
+	chain input {{
+		type filter hook input priority filter; policy drop;
+
+		ct state established,related accept
+		ct state invalid drop
+		iif "lo" accept
+		iifname "{LAN}" accept
+
+		# IPv4 over IPv6 のトンネル。中の IPv4 は {TUNNEL} としてもう一度ここを通る
+		iifname "{c['wan']}" meta l4proto ipip accept
+		iifname "{c['wan']}" icmpv6 type {{
+			destination-unreachable,
+			packet-too-big,
+			time-exceeded,
+			parameter-problem,
+			echo-request,
+			nd-router-advert,
+			nd-neighbor-solicit,
+			nd-neighbor-advert,
+		}} accept
+		iifname "{c['wan']}" udp sport 547 udp dport 546 accept
+		iifname "{TUNNEL}" icmp type {{ destination-unreachable, time-exceeded, echo-request }} accept
+	}}
+
+	chain forward {{
+		type filter hook forward priority filter; policy drop;
+
+		ct state established,related accept
+		ct state invalid drop
+		iifname "{LAN}" oifname {{ "{TUNNEL}", "{c['wan']}" }} accept
+	}}
+
+	chain clamp {{
+		type filter hook forward priority mangle; policy accept;
+		iifname "{TUNNEL}" tcp flags syn tcp option maxseg size set rt mtu
+		oifname "{TUNNEL}" tcp flags syn tcp option maxseg size set rt mtu
+	}}
+}}
+
+table ip hgwbase_nat
+flush table ip hgwbase_nat
+"""
+    # MAP-E の NAT は mapeced が、DS-Lite の NAT は事業者の側がする
+    if c["service"] == "fixed-ip":
+        text += f"""
+table ip hgwbase_nat {{
+	chain postrouting {{
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "{TUNNEL}" masquerade
+	}}
+}}
+"""
+    return text
+
+
+def render(c: dict) -> dict[str, str]:
+    networkd = "/etc/systemd/network"
+    files = {
+        f"{networkd}/10-hgwbase-wan.network": wan_network(c),
+        f"{networkd}/20-hgwbase-lan.netdev": f"[NetDev]\nName={LAN}\nKind=bridge\n",
+        f"{networkd}/20-hgwbase-lan.network": lan_network(c),
+        f"{networkd}/20-hgwbase-lan-ports.network": (
+            f"[Match]\nName={' '.join(c['ports'])}\n\n"
+            f"[Link]\nRequiredForOnline=no\n\n[Network]\nBridge={LAN}\n"
+        ),
+        # トンネルは mapeced が作って UP にする。networkd は経路だけを持つ
+        f"{networkd}/30-hgwbase-tunnel.network": (
+            f"[Match]\nName={TUNNEL}\n\n"
+            "[Link]\nActivationPolicy=manual\nRequiredForOnline=no\n\n"
+            "[Network]\nKeepConfiguration=yes\nLinkLocalAddressing=no\n\n"
+            "[Route]\nDestination=0.0.0.0/0\n"
+        ),
+        "/etc/systemd/networkd.conf.d/hgwbase.conf": (
+            "[Network]\nIPv4Forwarding=yes\nIPv6Forwarding=yes\n"
+        ),
+        "/etc/systemd/resolved.conf.d/hgwbase.conf": (
+            "[Resolve]\n"
+            f"DNSStubListenerExtra={c['address'].ip}\nDNSStubListenerExtra=::\n"
+        ),
+        "/etc/mapeced/config.toml": mapeced(c),
+    }
+    files = {path: HEADER + "\n" + text for path, text in files.items()}
+    files["/etc/nftables.conf"] = nftables(c)
+    if c["ipv6"] == "ra":
+        files["/etc/hgwbase/lan-ipv6-relay.env"] = f"WAN={c['wan']}\nLAN={LAN}\n"
+    return files
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def apply(force: bool) -> None:
+    config = load()
+    for nic in [config["wan"], *config["ports"]]:
+        if not Path("/sys/class/net", nic).exists():
+            print(f"注意: {nic} がこのホストにない", file=sys.stderr)
+    files = render(config)
+    known = json.loads(MANIFEST.read_text()) if MANIFEST.exists() else {}
+
+    edited = [
+        path
+        for path in sorted(files.keys() | known.keys())
+        if path in known
+        and Path(path).exists()
+        and digest(Path(path).read_bytes()) != known[path]
+    ]
+    if edited and not force:
+        raise ConfigError(
+            "手で直したファイルがあるので止めた (--force で上書きする):\n  "
+            + "\n  ".join(edited)
+        )
+
+    for path in known.keys() - files.keys():
+        Path(path).unlink(missing_ok=True)
+    for path, text in files.items():
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 前からあったファイル (パッケージの既定など) と、上書きする手直しは残しておく
+        if target.exists() and (path not in known or path in edited):
+            target.replace(f"{path}.hgwbase-old")
+        target.write_text(text)
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    MANIFEST.write_text(
+        json.dumps({p: digest(t.encode()) for p, t in files.items()}, indent=2) + "\n"
+    )
+
+    def run(*command: str) -> None:
+        subprocess.run(command, check=True)
+
+    run("nft", "-c", "-f", "/etc/nftables.conf")
+    relay = "hgwbase-lan-ipv6-relay.service"
+    units = ["systemd-networkd", "systemd-resolved", "nftables", "mapeced"]
+    run("systemctl", "--quiet", "enable", *units)
+    # nftables の restart は全テーブルを消すので、読み直しだけにする
+    run("systemctl", "stop", "mapeced")
+    run("systemctl", "reload-or-restart", "nftables")
+    run("systemctl", "restart", "systemd-networkd")
+    run("networkctl", "reload")
+    run("systemctl", "restart", "systemd-resolved")
+    if config["ipv6"] == "ra":
+        run("systemctl", "--quiet", "enable", relay)
+        run("systemctl", "restart", relay)
+    else:
+        run("systemctl", "--quiet", "disable", "--now", relay)
+    # mapeced は network-online.target を待つので、ここでは待たない
+    run("systemctl", "--no-block", "start", "mapeced")
+    print(f"反映した。LAN のアドレスは {config['address']}")
+
+
+def nics() -> list[tuple[str, str]]:
+    """物理 NIC の名前と、画面に出す説明 (リンクの状態、MAC、ドライバ)。"""
+    paths = [
+        path
+        for path in sorted(Path("/sys/class/net").iterdir())
+        if (path / "device").exists()
+    ]
+    # リンクの状態は UP にしないと分からず、つながるまでに数秒かかる
+    for path in paths:
+        subprocess.run(["ip", "link", "set", path.name, "up"], check=False)
+    time.sleep(5)
+    result = []
+    for path in paths:
+        try:
+            carrier = (path / "carrier").read_text().strip() == "1"
+        except OSError:
+            carrier = False
+        driver = os.path.basename(os.path.realpath(path / "device/driver"))
+        mac = (path / "address").read_text().strip()
+        result.append(
+            (path.name, f"{'link up  ' if carrier else 'no link  '} {mac} {driver}")
+        )
+    return result
+
+
+def ask(*args: str) -> str:
+    """whiptail で聞く。Esc や Cancel なら終わる。"""
+    result = subprocess.run(
+        ["whiptail", "--title", "hgwbase", *args], stderr=subprocess.PIPE, text=True
+    )
+    if result.returncode != 0:
+        sys.exit("中断した")
+    return result.stderr.strip()
+
+
+def wizard() -> None:
+    # コンソールの既定のフォントに日本語が無いので、画面は英語にする
+    candidates = nics()
+    if len(candidates) < 2:
+        raise ConfigError("物理 NIC が 2 つ以上要る (WAN と LAN)")
+    menu = [item for nic in candidates for item in nic]
+    size = str(len(candidates))
+    while True:
+        wan = ask("--menu", "WAN port (to the ONU)", "20", "76", size, *menu)
+        rest = [nic for nic in candidates if nic[0] != wan]
+        items = [item for nic in rest for item in (*nic, "on")]
+        ports = ask(
+            "--separate-output",
+            "--checklist",
+            "LAN ports (bridged). Space to toggle.",
+            *("20", "76", size, *items),
+        ).split()
+        service = ask(
+            "--menu",
+            "IPv4 service",
+            *("15", "76", "3"),
+            *("mape", "v6plus / OCN Virtual Connect (MAP-E)"),
+            *("fixed-ip", "v6plus with a fixed IPv4 address"),
+            *("dslite", "DS-Lite (transix, etc.)"),
+        )
+        ipv6 = ask(
+            "--menu",
+            "How does the line give IPv6?",
+            *("15", "76", "2"),
+            *("pd", "DHCPv6-PD: with Hikari Denwa, or FLET'S Hikari Cross"),
+            *("ra", "RA /64 only: without Hikari Denwa"),
+        )
+        text = f'[wan]\ninterface = "{wan}"\nservice = "{service}"\nipv6 = "{ipv6}"\n'
+        if service == "fixed-ip":
+            text += "\n[fixed_ip]\n"
+            for key, label, example in (
+                ("address", "Fixed IPv4 address", ""),
+                ("br", "Tunnel endpoint (BR) IPv6 address", "2404:9200:225:100::65"),
+                ("interface_id", "Interface ID, like ::12:3456:789a:bc00", "::"),
+            ):
+                text += f"{key} = {json.dumps(ask('--inputbox', label, '10', '76', example))}\n"
+        if service == "dslite":
+            aftr = ask(
+                "--inputbox",
+                "AFTR host name (empty: get it by DHCPv6)",
+                *("10", "76", "gw.transix.jp"),
+            )
+            text += f"\n[dslite]\naftr = {json.dumps(aftr)}\n"
+        address = ask(
+            "--inputbox", "LAN address of this router", "10", "76", "192.168.1.1/24"
+        )
+        text += f"\n[lan]\ninterfaces = {json.dumps(ports)}\naddress = {json.dumps(address)}\n"
+        try:
+            validate(tomllib.loads(text))
+            break
+        except (ConfigError, tomllib.TOMLDecodeError):
+            ask(
+                "--msgbox",
+                f"Some answers are not valid. Try again.\n\n{text}",
+                "24",
+                "76",
+            )
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(text)
+    print(f"{CONFIG} を作った")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("command", choices=["wizard", "check", "apply"])
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.command != "check" and os.geteuid() != 0:
+            raise ConfigError("root で動かす (sudo)")
+        if args.command == "wizard":
+            wizard()
+        elif args.command == "check":
+            load()
+            print("OK")
+        else:
+            apply(args.force)
+    except (ConfigError, subprocess.CalledProcessError) as e:
+        sys.exit(f"hgwbase-config: {e}")
+
+
+if __name__ == "__main__":
+    main()

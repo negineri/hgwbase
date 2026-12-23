@@ -1,0 +1,86 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # 毎月、その時点の更新を入れた ISO を出す
+  schedule:
+    - cron: "17 18 1 * *"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release に出す
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=13.$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            shellcheck xorriso apt-utils debian-archive-keyring \
+            qemu-system-x86 qemu-utils ovmf imagemagick mtools dosfstools \
+            bind9-dnsutils curl dnsmasq-base kea-dhcp6-server netcat-openbsd nftables radvd tcpdump udhcpc
+          sudo systemctl disable --now kea-dhcp6-server radvd || true
+      - name: Lint
+        run: |
+          shellcheck -s bash installer/setup.sh scripts/*.sh tests/*.sh debian-pkg/usr/lib/hgwbase/firstboot
+          python3 -m py_compile scripts/*.py tests/*.py debian-pkg/usr/sbin/hgwbase-config
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build the ISO
+        run: |
+          mkdir build
+          scripts/build-iso.py --version "$VERSION" -o "build/hgwbase-$VERSION-amd64.iso"
+          cd build && sha256sum hgwbase-* | tee SHA256SUMS
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - name: Install it in QEMU and route traffic
+        run: sudo tests/e2e.py build/hgwbase-*-amd64.iso
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: e2e-failure
+          path: e2e-failure.png
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iso
+          path: build/
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.release)
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: iso
+          path: build
+      - run: gh release create "$VERSION" build/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "hgwbase $VERSION" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
