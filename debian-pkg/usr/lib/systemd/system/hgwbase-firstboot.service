@@ -10,7 +10,11 @@ ConditionPathExists=!/var/lib/hgwbase/firstboot-done
 [Service]
 Type=oneshot
 Environment=HOME=/root LC_ALL=C.UTF-8 TERM=linux
+# 起動した後にやり直すときは、tty1 のログイン画面と端末を取り合って SIGHUP で落ちる。止めておき、
+# 終わったら戻す
+ExecStartPre=-/usr/bin/systemctl stop getty@tty1.service
 ExecStart=/usr/lib/hgwbase/firstboot
+ExecStopPost=-/usr/bin/systemctl --no-block start getty@tty1.service
 StandardInput=tty
 StandardOutput=tty
 StandardError=journal+console
