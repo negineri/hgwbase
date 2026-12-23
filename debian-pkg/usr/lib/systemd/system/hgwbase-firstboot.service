@@ -1,0 +1,22 @@
+[Unit]
+Description=First boot setup of hgwbase
+Documentation=https://github.com/negineri/hgwbase
+After=local-fs.target systemd-networkd.service systemd-udev-settle.service systemd-vconsole-setup.service
+Wants=systemd-udev-settle.service
+# ログイン画面より先に、tty1 で設定を聞く
+Before=getty@tty1.service
+ConditionPathExists=!/var/lib/hgwbase/firstboot-done
+
+[Service]
+Type=oneshot
+Environment=HOME=/root LC_ALL=C.UTF-8 TERM=linux
+ExecStart=/usr/lib/hgwbase/firstboot
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal+console
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

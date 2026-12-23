@@ -1,0 +1,31 @@
+#!/bin/bash
+# 初回の起動で hgwbase-firstboot.service が動かす。上から順に、最初に当てはまるものをする。
+#
+# 1. 持ち込みの firstboot.sh がある (docs/site.md): それに任せる。成功するまで起動のたびに動く
+# 2. /etc/hgwbase/config.toml がある: 反映する
+# 3. どちらも無い: 画面で聞いて config.toml を作り、反映する
+#
+# 失敗や中断のときは、ログイン画面にやり直し方を出す
+set -Eeuo pipefail
+
+site=/var/lib/hgwbase/site
+issue=/etc/issue.d/hgwbase.issue
+mkdir -p /var/lib/hgwbase /etc/issue.d
+
+report() {
+  printf '\n[hgwbase] %s\n' "$@" >"$issue"
+}
+trap 'report "First boot setup FAILED. See: journalctl -u hgwbase-firstboot" "Retry: sudo systemctl start hgwbase-firstboot"' ERR
+
+if [ -e "$site/firstboot.sh" ]; then
+  report "Running the site setup (firstboot.sh)."
+  bash "$site/firstboot.sh"
+else
+  if [ ! -e /etc/hgwbase/config.toml ] && ! hgwbase-config wizard; then
+    report "Not configured yet. Log in and run: sudo hgwbase-config wizard && sudo hgwbase-config apply"
+    exit 0
+  fi
+  hgwbase-config apply
+fi
+touch /var/lib/hgwbase/firstboot-done
+rm -f "$issue"
