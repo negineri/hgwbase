@@ -2,7 +2,7 @@ Package: hgwbase
 Version: @VERSION@
 Architecture: all
 Maintainer: negineri <negineri@sfc.wide.ad.jp>
-Depends: python3 (>= 3.11), mapeced (>= 0.4), nftables, iproute2, systemd-resolved, systemd-timesyncd, radvd, ndppd, whiptail
+Depends: python3 (>= 3.11), mapeced (>= 0.4), nftables, iproute2, procps, systemd-resolved, systemd-timesyncd, radvd, ndppd, whiptail
 Recommends: openssh-server, unattended-upgrades, sudo, ca-certificates, curl, tcpdump, bind9-dnsutils, ethtool, vim-tiny
 Section: net
 Priority: optional

@@ -25,6 +25,7 @@ from pathlib import Path
 
 CONFIG = Path("/etc/hgwbase/config.toml")
 MANIFEST = Path("/var/lib/hgwbase/generated.json")
+SYSCTL = "/etc/sysctl.d/90-hgwbase.conf"
 LAN = "lan0"
 TUNNEL = "wan4"
 SERVICES = {
@@ -301,6 +302,9 @@ def render(c: dict) -> dict[str, str]:
             "[Resolve]\n"
             f"DNSStubListenerExtra={c['address'].ip}\nDNSStubListenerExtra=::\n"
         ),
+        # resolved の :: の待ち受けは IPV6_V6ONLY を付けない。そのままだと IPv4 も含む待ち受けになり、
+        # 127.0.0.53 などと重なって TCP だけ開けない
+        SYSCTL: "net.ipv6.bindv6only = 1\n",
         "/etc/mapeced/config.toml": mapeced(c),
     }
     files = {path: HEADER + "\n" + text for path, text in files.items()}
@@ -361,6 +365,7 @@ def apply(force: bool) -> None:
     run("systemctl", "reload-or-restart", "nftables")
     run("systemctl", "restart", "systemd-networkd")
     run("networkctl", "reload")
+    run("sysctl", "--quiet", "--load", SYSCTL)
     run("systemctl", "restart", "systemd-resolved")
     if config["ipv6"] == "ra":
         run("systemctl", "--quiet", "enable", relay)

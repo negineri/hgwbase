@@ -219,6 +219,14 @@ def connect(lab: Lab, service: str, ipv6: str) -> None:
     size = lab.curl("-4", "blob", "-o", "/dev/null", "-w", "%{size_download}")
     ok("大きなファイルの転送", size == "20000000")
     wait("IPv6 で HTTP", 60, lambda: lab.curl("-6") == "hello")
+    # RA で配る DNS サーバーは、LAN のリンクローカルアドレス
+    route = lab.client("ip", "-6", "route", "show", "default")
+    servers = ["192.168.1.1", re.search(r"via (\S+)", route).group(1) + f"%{LAN1}"]
+    for server in servers:
+        for option in ("+notcp", "+tcp"):
+            query = ["dig", "+short", "+time=3", "+tries=1", option, f"@{server}"]
+            answer = lab.client(*query, "www.lab.example", check=False).strip()
+            ok(f"DNS {option} @{server}", answer == "198.51.100.10")
     if service == "mape":
         # 16 ポートの 1 ブロックでは足りない数を同時に張る
         many = "for i in $(seq 100); do curl -4 -sS -m 20 --limit-rate 2M "

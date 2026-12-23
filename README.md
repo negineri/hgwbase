@@ -82,6 +82,7 @@ address = "192.168.1.1/24"
 | --- | --- |
 | `/etc/systemd/network/*-hgwbase-*` | WAN、LAN のブリッジと DHCP サーバー、トンネル (`wan4`) の経路 |
 | `/etc/systemd/resolved.conf.d/hgwbase.conf` | LAN 向けの DNS。ISP の DNS サーバーに転送する |
+| `/etc/sysctl.d/90-hgwbase.conf` | DNS を IPv6 の TCP でも受けるための設定 |
 | `/etc/nftables.conf` | WAN から入る通信を既定で落とすファイアウォール、固定 IP の NAT |
 | `/etc/mapeced/config.toml` | IPv4 over IPv6 のトンネル |
 
@@ -99,7 +100,6 @@ hgwbase と mapeced は apt のリポジトリが無いので、新しい deb �
 
 - PPPoE には対応していません
 - ポート開放の設定は `/etc/nftables.conf` を直接直します。MAP-E で外から使えるポートは、割り当てられた範囲だけです
-- ルーターの DNS は、IPv6 では UDP だけで応答します (IPv4 では TCP でも応答します)
 
 ## ISO を作る
 
