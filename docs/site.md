@@ -31,6 +31,9 @@
 `firstboot.sh` の中で `hgwbase-config apply` を呼びます。途中で再起動したいときは、どこまで進んだかを
 自分で記録し、`systemctl reboot` のあとに 0 以外で終わります。
 
+`firstboot.sh` の標準出力は画面 (tty1) に出ます。後から `journalctl` で見たいものは、`systemd-cat` などで
+journal にも送ってください。
+
 ## 例: 操作なしで入れる
 
 `preseed.cfg` に、聞かれることの答えを書きます。**書いたディスクは確認なしで消えます。**

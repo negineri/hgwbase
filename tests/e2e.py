@@ -322,6 +322,15 @@ def main() -> None:
             lab.ssh("cat /etc/hgwbase-release; uname -r; df -h / | tail -1"), flush=True
         )
 
+        # 起動した後のやり直し。ログイン画面が tty1 を使っていても動くこと
+        lab.sudo("rm /var/lib/hgwbase/firstboot-done")
+        lab.sudo("systemctl start hgwbase-firstboot")
+        ok("初回の設定のやり直し", "done" in lab.ssh("ls /var/lib/hgwbase"))
+        wait(
+            "ログイン画面が戻る", 30,
+            lambda: "active" == ssh_probe(lab, "systemctl is-active getty@tty1").strip(),
+        )  # fmt: skip
+
         print("== mape / pd (後から WAN をつなぐ)", flush=True)
         connect(lab, "mape", "pd")
         sh(HERE / "isp.sh", "down", WAN)
