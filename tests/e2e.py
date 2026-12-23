@@ -240,11 +240,13 @@ def connect(lab: Lab, service: str, ipv6: str) -> None:
         service, "240b:250:1234:5600:12:3456:789a:bc00"
     )
     if service != "dslite":
-        ping = ["ip", "netns", "exec", "isp", "ping", "-6", "-c1", "-W2", ce]
-        ok(
-            "WAN から ping は届く",
-            subprocess.run(ping, stdout=subprocess.DEVNULL).returncode == 0,
+        # 下の「届かない」が空振りでないことを示すためのもの。1 個落ちただけでは失敗にしない
+        ping = sh(
+            *("ip", "netns", "exec", "isp", "ping", "-6", "-c5", "-i0.5", "-W2", ce),
+            check=False,
         )
+        summary = re.search(r"\d+ packets transmitted.*", ping)
+        ok(f"WAN から ping は届く ({summary and summary[0]})", "bytes from" in ping)
         for port in ("22", "53"):
             probe = [
                 "ip",
