@@ -18,6 +18,9 @@ iputils-ping
 mtr-tiny
 tcpdump
 
+# /boot/efi の起動時の検査。無いと検査が飛ばされ、突然の停電で付いた印が残り続ける
+dosfstools
+
 # ハードウェアの確認
 lm-sensors
 nvme-cli

@@ -314,6 +314,7 @@ def main() -> None:
             not lab.ssh("systemctl --failed --plain --no-legend").strip(),
         )
         ok("持ち込みの setup.sh", lab.ssh("ls /etc/site-setup-ran"))
+        ok("/boot/efi を検査できる", lab.ssh("ls /usr/sbin/fsck.fat"))
         ok("応答ファイルが残っていない",
            "preseed" not in lab.sudo("ls /var/lib/hgwbase/site"))  # fmt: skip
         ok(
